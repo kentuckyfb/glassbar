@@ -167,6 +167,7 @@ struct Calendar {
     month: u32, // 1..=12
     nav_at: Option<Instant>,
     nav_dir: i32,
+    closed_at: Option<Instant>,
 }
 
 fn days_in_month(y: i32, m: u32) -> u32 {
@@ -500,12 +501,12 @@ impl GlassBar {
             if id == "start" {
                 draw_launcher_glyph(&painter, r.center(), accent, t);
                 if resp.clicked() {
-                    sys::send_keys(&[sys::KEY_WIN]);
+                    flyout_button(sys::Flyout::Start, || sys::send_keys(&[sys::KEY_WIN]));
                 }
             } else {
                 glyph(&painter, r.center(), '\u{E721}', 14.0, th.text);
                 if resp.clicked() {
-                    sys::send_keys(&[sys::KEY_WIN, b'S' as u16]);
+                    flyout_button(sys::Flyout::Search, || sys::send_keys(&[sys::KEY_WIN, b'S' as u16]));
                 }
             }
             if resp.secondary_clicked() {
@@ -575,7 +576,7 @@ impl GlassBar {
         hover_fx(&ctx, &painter, &resp, tray, &th);
         glyph(&painter, tray.center(), '\u{E70E}', 10.0, th.text);
         if resp.clicked() {
-            sys::open_tray_overflow();
+            flyout_button(sys::Flyout::Tray, sys::open_tray_overflow);
         }
         x += TRAY_W;
 
@@ -605,7 +606,7 @@ impl GlassBar {
             glyph(&painter, pos2(gx, cy), char::from_u32(code).unwrap_or('?'), 13.0, th.text);
         }
         if resp.clicked() {
-            sys::send_keys(&[sys::KEY_WIN, b'A' as u16]);
+            flyout_button(sys::Flyout::QuickSettings, || sys::send_keys(&[sys::KEY_WIN, b'A' as u16]));
         }
         x += self.status_w();
 
@@ -634,6 +635,11 @@ impl GlassBar {
     fn toggle_calendar(&mut self) {
         if self.cal.open {
             self.cal.open = false;
+            return;
+        }
+        // Clicking the clock first takes focus from the calendar, which closes
+        // it; that same click must not open it again.
+        if self.cal.closed_at.is_some_and(|t| t.elapsed() < Duration::from_millis(400)) {
             return;
         }
         let now = sys::local_time();
@@ -729,6 +735,7 @@ impl GlassBar {
         }
         if close && self.cal.open {
             self.cal.open = false;
+            self.cal.closed_at = Some(Instant::now());
         }
     }
 }
@@ -788,6 +795,15 @@ impl eframe::App for GlassBar {
 impl Drop for GlassBar {
     fn drop(&mut self) {
         sys::restore_taskbar();
+    }
+}
+
+/// A dock button that opens a Windows flyout and closes it on a second click.
+fn flyout_button(kind: sys::Flyout, open: impl FnOnce()) {
+    match sys::flyout_toggle(kind) {
+        sys::Toggle::Open => open(),
+        sys::Toggle::Close => sys::close_flyout(),
+        sys::Toggle::Nothing => {}
     }
 }
 

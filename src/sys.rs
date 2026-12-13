@@ -3,12 +3,14 @@
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Power::*;
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -657,7 +659,15 @@ pub fn watch_windows(on_change: impl Fn() + Send + Sync + 'static) {
             return;
         }
         if event == EVENT_SYSTEM_FOREGROUND {
-            center_flyout(hwnd);
+            let kind = flyout_kind(hwnd);
+            let prev = FG_FLYOUT.swap(kind as u8, Ordering::Relaxed);
+            if prev != Flyout::None as u8 && prev != kind as u8 {
+                CLOSED_KIND.store(prev, Ordering::Relaxed);
+                CLOSED_AT.store(GetTickCount64(), Ordering::Relaxed);
+            }
+            if kind != Flyout::None {
+                center_flyout(hwnd, kind);
+            }
         }
         if let Some(f) = ON_CHANGE.get() {
             f();
@@ -778,24 +788,74 @@ pub fn open_tray_overflow() {
     });
 }
 
-/// Windows anchors its flyouts to the right corner; move them over the dock.
-unsafe fn center_flyout(hwnd: HWND) {
-    let class = class_name(hwnd);
-    let overflow = matches!(class.as_str(), "TopLevelWindowForOverflowXamlIsland" | "NotifyIconOverflowWindow");
-    let flyout = match class.as_str() {
-        _ if overflow => true,
-        "ControlCenterWindow" => true,
+/// The Windows panels the dock buttons open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Flyout {
+    None = 0,
+    Start,
+    Search,
+    QuickSettings,
+    Tray,
+    Other, // notification center and other shell popups
+}
+
+/// Which flyout is in the foreground right now (kept by the event hook).
+static FG_FLYOUT: AtomicU8 = AtomicU8::new(0);
+/// The last flyout that lost the foreground, and when (GetTickCount64).
+static CLOSED_KIND: AtomicU8 = AtomicU8::new(0);
+static CLOSED_AT: AtomicU64 = AtomicU64::new(0);
+
+unsafe fn flyout_kind(hwnd: HWND) -> Flyout {
+    match class_name(hwnd).as_str() {
+        "TopLevelWindowForOverflowXamlIsland" | "NotifyIconOverflowWindow" => Flyout::Tray,
+        "ControlCenterWindow" => Flyout::QuickSettings,
         "Windows.UI.Core.CoreWindow" | "Xaml_WindowedPopupClass" => {
             let exe = process_path(hwnd as isize).to_lowercase();
-            ["shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe", "shellhost.exe"]
-                .iter()
-                .any(|n| exe.ends_with(n))
+            if exe.ends_with("startmenuexperiencehost.exe") {
+                Flyout::Start
+            } else if exe.ends_with("searchhost.exe") {
+                Flyout::Search
+            } else if exe.ends_with("shellexperiencehost.exe") || exe.ends_with("shellhost.exe") {
+                Flyout::Other
+            } else {
+                Flyout::None
+            }
         }
-        _ => false,
-    };
-    if !flyout {
-        return;
+        _ => Flyout::None,
     }
+}
+
+pub enum Toggle {
+    Open,
+    Close,
+    Nothing,
+}
+
+/// What a dock button for `kind` should do. Windows closes its flyouts on
+/// mouse-down outside them, so by the time our click lands the flyout may
+/// have just closed: that click was meant to close it, not reopen it.
+pub fn flyout_toggle(kind: Flyout) -> Toggle {
+    unsafe {
+        if flyout_kind(GetForegroundWindow()) == kind {
+            return Toggle::Close;
+        }
+        let ago = GetTickCount64().saturating_sub(CLOSED_AT.load(Ordering::Relaxed));
+        if CLOSED_KIND.load(Ordering::Relaxed) == kind as u8 && ago < 400 {
+            return Toggle::Nothing;
+        }
+    }
+    Toggle::Open
+}
+
+/// Close the flyout that has the foreground.
+pub fn close_flyout() {
+    send_keys(&[VK_ESCAPE]);
+}
+
+/// Windows anchors its flyouts to the right corner; move them over the dock.
+unsafe fn center_flyout(hwnd: HWND, kind: Flyout) {
+    let overflow = kind == Flyout::Tray;
     let mon = primary_monitor().rect;
     let mut r: RECT = zeroed();
     GetWindowRect(hwnd, &mut r);
