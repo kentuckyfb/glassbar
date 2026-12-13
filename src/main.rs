@@ -4,7 +4,7 @@ mod sys;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,44 @@ const CAL_SLIDE: f32 = 28.0; // how far it rises while opening
 
 /// Set by the window-event hook; tells the UI to re-read the window list.
 static DIRTY: AtomicBool = AtomicBool::new(true);
+
+// Auto-hide over fullscreen apps. While the dock is tucked away, a small
+// background thread watches for the cursor touching the bottom edge under it.
+const HIDE_DELAY: Duration = Duration::from_millis(700); // grace period after the cursor leaves
+const REVEAL_MARGIN: f32 = 40.0; // how far above the dock the cursor may stray
+static EDGE_WATCH: AtomicBool = AtomicBool::new(false);
+static EDGE_HIT: AtomicBool = AtomicBool::new(false);
+static ZONE_L: AtomicI32 = AtomicI32::new(0);
+static ZONE_R: AtomicI32 = AtomicI32::new(0);
+static ZONE_B: AtomicI32 = AtomicI32::new(0);
+
+fn spawn_edge_watcher(ctx: egui::Context) -> std::thread::Thread {
+    std::thread::spawn(move || {
+        let mut streak = 0;
+        loop {
+            if !EDGE_WATCH.load(Ordering::Relaxed) {
+                streak = 0;
+                std::thread::park();
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+            let (x, y) = sys::cursor_pos();
+            let at_edge = y >= ZONE_B.load(Ordering::Relaxed) - 2
+                && x >= ZONE_L.load(Ordering::Relaxed)
+                && x <= ZONE_R.load(Ordering::Relaxed);
+            streak = if at_edge { streak + 1 } else { 0 };
+            // Two ticks in a row, so a cursor merely swept past doesn't pop it up.
+            if streak >= 2 {
+                streak = 0;
+                EDGE_WATCH.store(false, Ordering::Relaxed);
+                EDGE_HIT.store(true, Ordering::Relaxed);
+                ctx.request_repaint();
+            }
+        }
+    })
+    .thread()
+    .clone()
+}
 
 #[derive(Clone, Copy, PartialEq)]
 struct Theme {
@@ -156,6 +194,11 @@ struct GlassBar {
     last_health: Instant,
     last_frame: Instant,
     cal: Calendar,
+    fullscreen: bool,    // the foreground app covers the whole monitor
+    revealed: bool,      // shown over it because the cursor hit the bottom edge
+    last_inside: Instant, // last time the cursor was over the revealed dock
+    slide: f32,          // 0 = in place, 1 = fully below the screen
+    watcher: std::thread::Thread,
 }
 
 #[derive(Default)]
@@ -238,6 +281,11 @@ impl GlassBar {
             last_health: Instant::now(),
             last_frame: Instant::now(),
             cal: Calendar::default(),
+            fullscreen: false,
+            revealed: false,
+            last_inside: Instant::now(),
+            slide: 0.0,
+            watcher: spawn_edge_watcher(ctx.clone()),
         }
     }
 
@@ -281,10 +329,60 @@ impl GlassBar {
         let w = (width_pts * self.scale).round() as i32;
         let h = (BAR_H * self.scale).round() as i32;
         let x = mon.l + (mon.r - mon.l - w) / 2;
-        let y = mon.b - (GAP * self.scale).round() as i32 - h;
+        let gap = (GAP * self.scale).round() as i32;
+        let y = mon.b - gap - h + (self.slide * (h + gap) as f32).round() as i32;
         if self.placed != Some((x, y, w, h)) {
-            sys::place_window(self.hwnd, x, y, w, h);
+            sys::place_window(self.hwnd, x, y, w, h, self.topmost);
             self.placed = Some((x, y, w, h));
+        }
+        ZONE_L.store(x, Ordering::Relaxed);
+        ZONE_R.store(x + w, Ordering::Relaxed);
+        ZONE_B.store(mon.b, Ordering::Relaxed);
+    }
+
+    /// Over a fullscreen app the dock slides off the bottom of the screen and
+    /// comes back while the cursor rests on the bottom edge beneath it.
+    fn autohide(&mut self, ctx: &egui::Context) {
+        let Some(mon) = self.monitor else { return };
+        let fs = sys::is_fullscreen(self.foreground, mon) && !self.cal.open;
+        if fs != self.fullscreen {
+            self.fullscreen = fs;
+            self.revealed = false;
+        }
+        if self.fullscreen {
+            if EDGE_HIT.swap(false, Ordering::Relaxed) {
+                self.revealed = true;
+                self.last_inside = Instant::now();
+            }
+            if self.revealed {
+                if let Some((x, y, w, _)) = self.placed {
+                    let m = (REVEAL_MARGIN * self.scale) as i32;
+                    let (cx, cy) = sys::cursor_pos();
+                    if cx >= x - m && cx <= x + w + m && cy >= y - m {
+                        self.last_inside = Instant::now();
+                    } else if self.last_inside.elapsed() > HIDE_DELAY {
+                        self.revealed = false;
+                    }
+                }
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        } else {
+            EDGE_HIT.store(false, Ordering::Relaxed);
+        }
+
+        let shown = !self.fullscreen || self.revealed;
+        let watch = !shown;
+        if EDGE_WATCH.swap(watch, Ordering::Relaxed) != watch && watch {
+            self.watcher.unpark();
+        }
+        let t = ctx.animate_bool_with_time(Id::new("dock-shown"), shown, 0.22);
+        self.slide = 1.0 - ease_out(t);
+        // Stay on top while any of the dock is on screen, so it can slide
+        // over the game; once gone, drop behind everything.
+        let want_top = t > 0.0;
+        if want_top != self.topmost {
+            sys::set_topmost(self.hwnd, want_top);
+            self.topmost = want_top;
         }
     }
 
@@ -305,15 +403,6 @@ impl GlassBar {
         let pinned: Vec<String> = self.pinned.iter().map(|p| p.to_lowercase()).collect();
         let order = &self.order;
         self.icons.retain(|k, _| order.contains(k) || pinned.contains(k));
-
-        // Step aside for fullscreen games and videos.
-        if let Some(mon) = self.monitor {
-            let want_top = !sys::is_fullscreen(self.foreground, mon);
-            if want_top != self.topmost {
-                sys::set_topmost(self.hwnd, want_top);
-                self.topmost = want_top;
-            }
-        }
     }
 
     /// Explorer likes to undo our changes (restarts, resolution changes).
@@ -772,6 +861,7 @@ impl eframe::App for GlassBar {
             groups.truncate(((room / SLOT).floor() as usize).max(1));
         }
         if self.ready {
+            self.autohide(ctx);
             self.place(self.dock_width(groups.len()));
         }
 
@@ -784,11 +874,13 @@ impl eframe::App for GlassBar {
         }
         self.calendar(ctx);
 
-        // Idle: sleep until the clock's next minute or the next health check.
+        // Idle: sleep until the clock's next minute or the next health check,
+        // but look again within a second for an app going fullscreen in place.
         let t = sys::local_time();
         let to_minute = Duration::from_secs(60 - t.second.min(59) as u64);
         let to_health = Duration::from_secs(5).saturating_sub(self.last_health.elapsed());
-        ctx.request_repaint_after(to_minute.min(to_health).max(Duration::from_millis(100)));
+        let wait = to_minute.min(to_health).min(Duration::from_secs(1));
+        ctx.request_repaint_after(wait.max(Duration::from_millis(100)));
     }
 }
 

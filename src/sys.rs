@@ -327,16 +327,27 @@ pub fn prepare_window(hwnd: isize) {
     }
 }
 
-pub fn place_window(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
+pub fn place_window(hwnd: isize, x: i32, y: i32, w: i32, h: i32, topmost: bool) {
     unsafe {
-        SetWindowPos(hwnd as HWND, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let after = if topmost { HWND_TOPMOST } else { HWND_BOTTOM };
+        SetWindowPos(hwnd as HWND, after, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 }
 
+/// On top of everything, or (off) behind everything. Plain HWND_NOTOPMOST would
+/// leave the dock at the top of the normal windows, still covering a game.
 pub fn set_topmost(hwnd: isize, on: bool) {
     unsafe {
-        let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let after = if on { HWND_TOPMOST } else { HWND_BOTTOM };
         SetWindowPos(hwnd as HWND, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+pub fn cursor_pos() -> (i32, i32) {
+    unsafe {
+        let mut p: POINT = zeroed();
+        GetCursorPos(&mut p);
+        (p.x, p.y)
     }
 }
 
@@ -658,8 +669,11 @@ pub fn watch_windows(on_change: impl Fn() + Send + Sync + 'static) {
         if event != EVENT_OBJECT_DESTROY && GetAncestor(hwnd, GA_ROOT) != hwnd {
             return;
         }
-        if event == EVENT_SYSTEM_FOREGROUND {
-            track_flyout(hwnd);
+        match event {
+            EVENT_SYSTEM_FOREGROUND => track_flyout(hwnd),
+            EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED | EVENT_OBJECT_DESTROY => flyout_gone(hwnd, event),
+            EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED => flyout_shown(hwnd, event),
+            _ => {}
         }
         if let Some(f) = ON_CHANGE.get() {
             f();
@@ -805,28 +819,71 @@ static CLOSED_AT: AtomicU64 = AtomicU64::new(0);
 
 /// Called by the event hook on every foreground change.
 unsafe fn track_flyout(hwnd: HWND) {
-    let now = GetTickCount64();
+    log(|| format!("foreground {:?} {} {}", hwnd, class_name(hwnd), process_path(hwnd as isize)));
     let open = OPEN_HWND.load(Ordering::Relaxed);
     if open != 0 && open != hwnd as isize {
-        CLOSED_KIND.store(OPEN_KIND.swap(0, Ordering::Relaxed), Ordering::Relaxed);
-        CLOSED_AT.store(now, Ordering::Relaxed);
-        OPEN_HWND.store(0, Ordering::Relaxed);
+        mark_closed("lost foreground");
     }
+    claim(hwnd);
     let by_class = flyout_kind(hwnd);
+    if by_class != Flyout::None {
+        center_flyout(hwnd, by_class);
+    }
+}
+
+/// A shell window appeared: if a button just asked for a flyout, this is it.
+unsafe fn flyout_shown(hwnd: HWND, event: u32) {
+    if PENDING_KIND.load(Ordering::Relaxed) != 0 && is_shell_window(hwnd) {
+        log(|| format!("shown ev={event:#x} {:?} {}", hwnd, class_name(hwnd)));
+        claim(hwnd);
+    }
+}
+
+/// The open flyout was hidden, cloaked or destroyed.
+unsafe fn flyout_gone(hwnd: HWND, event: u32) {
+    if OPEN_HWND.load(Ordering::Relaxed) == hwnd as isize {
+        log(|| format!("gone ev={event:#x} {:?}", hwnd));
+        mark_closed("hidden");
+    }
+}
+
+/// Link the window to the button that just asked for a flyout, or recognise it by class.
+unsafe fn claim(hwnd: HWND) {
     let pending = PENDING_KIND.load(Ordering::Relaxed);
-    let fresh = now.saturating_sub(PENDING_AT.load(Ordering::Relaxed)) < 1500;
+    let fresh = GetTickCount64().saturating_sub(PENDING_AT.load(Ordering::Relaxed)) < 2000;
     let kind = if pending != 0 && fresh && is_shell_window(hwnd) {
         PENDING_KIND.store(0, Ordering::Relaxed);
         pending
     } else {
-        by_class as u8
+        flyout_kind(hwnd) as u8
     };
-    if kind != 0 {
+    if kind != 0 && OPEN_HWND.load(Ordering::Relaxed) != hwnd as isize {
+        log(|| format!("open kind={kind} {:?} {}", hwnd, class_name(hwnd)));
         OPEN_KIND.store(kind, Ordering::Relaxed);
         OPEN_HWND.store(hwnd as isize, Ordering::Relaxed);
     }
-    if by_class != Flyout::None {
-        center_flyout(hwnd, by_class);
+}
+
+fn mark_closed(why: &str) {
+    let kind = OPEN_KIND.swap(0, Ordering::Relaxed);
+    OPEN_HWND.store(0, Ordering::Relaxed);
+    if kind != 0 {
+        log(|| format!("closed kind={kind} ({why})"));
+        CLOSED_KIND.store(kind, Ordering::Relaxed);
+        CLOSED_AT.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
+    }
+}
+
+/// Debug trace to %TEMP%\glassbar.log, only when GLASSBAR_LOG is set.
+pub fn log(msg: impl FnOnce() -> String) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("GLASSBAR_LOG").is_some()) {
+        return;
+    }
+    use std::io::Write;
+    let path = std::env::temp_dir().join("glassbar.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{} {}", unsafe { GetTickCount64() }, msg());
     }
 }
 
@@ -869,20 +926,49 @@ pub enum Toggle {
 /// mouse-down outside them, so by the time our click lands the flyout may
 /// have just closed: that click was meant to close it, not reopen it.
 pub fn flyout_toggle(kind: Flyout) -> Toggle {
-    unsafe {
-        let fg = GetForegroundWindow();
-        let open = OPEN_HWND.load(Ordering::Relaxed) == fg as isize && OPEN_KIND.load(Ordering::Relaxed) == kind as u8;
-        if open || flyout_kind(fg) == kind {
+    let decision = unsafe { decide(kind) };
+    log(|| {
+        let d = match decision {
+            Toggle::Open => "open",
+            Toggle::Close => "close",
+            Toggle::Nothing => "nothing (it just closed)",
+        };
+        format!("click kind={} -> {d}", kind as u8)
+    });
+    if matches!(decision, Toggle::Open) {
+        PENDING_KIND.store(kind as u8, Ordering::Relaxed);
+        PENDING_AT.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
+    }
+    decision
+}
+
+unsafe fn decide(kind: Flyout) -> Toggle {
+    let fg = GetForegroundWindow();
+    let open_hwnd = OPEN_HWND.load(Ordering::Relaxed);
+    if open_hwnd != 0 && OPEN_KIND.load(Ordering::Relaxed) == kind as u8 {
+        let h = open_hwnd as HWND;
+        if h == fg && is_showing(h) {
             return Toggle::Close;
         }
-        let ago = GetTickCount64().saturating_sub(CLOSED_AT.load(Ordering::Relaxed));
-        if CLOSED_KIND.load(Ordering::Relaxed) == kind as u8 && ago < 400 {
-            return Toggle::Nothing;
-        }
-        PENDING_KIND.store(kind as u8, Ordering::Relaxed);
-        PENDING_AT.store(GetTickCount64(), Ordering::Relaxed);
+        // It was open and no event said it closed: the mouse-down of this click did.
+        mark_closed("closed by this click");
+        return Toggle::Nothing;
+    }
+    if flyout_kind(fg) == kind {
+        return Toggle::Close;
+    }
+    let ago = GetTickCount64().saturating_sub(CLOSED_AT.load(Ordering::Relaxed));
+    if CLOSED_KIND.load(Ordering::Relaxed) == kind as u8 && ago < 600 {
+        return Toggle::Nothing;
     }
     Toggle::Open
+}
+
+/// Visible and not cloaked by DWM.
+unsafe fn is_showing(h: HWND) -> bool {
+    let mut cloaked = 0u32;
+    DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, &mut cloaked as *mut _ as *mut c_void, 4);
+    IsWindowVisible(h) != 0 && cloaked == 0
 }
 
 /// Close the flyout that has the foreground.
