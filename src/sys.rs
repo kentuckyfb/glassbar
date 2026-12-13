@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::*;
@@ -659,15 +659,7 @@ pub fn watch_windows(on_change: impl Fn() + Send + Sync + 'static) {
             return;
         }
         if event == EVENT_SYSTEM_FOREGROUND {
-            let kind = flyout_kind(hwnd);
-            let prev = FG_FLYOUT.swap(kind as u8, Ordering::Relaxed);
-            if prev != Flyout::None as u8 && prev != kind as u8 {
-                CLOSED_KIND.store(prev, Ordering::Relaxed);
-                CLOSED_AT.store(GetTickCount64(), Ordering::Relaxed);
-            }
-            if kind != Flyout::None {
-                center_flyout(hwnd, kind);
-            }
+            track_flyout(hwnd);
         }
         if let Some(f) = ON_CHANGE.get() {
             f();
@@ -800,11 +792,52 @@ pub enum Flyout {
     Other, // notification center and other shell popups
 }
 
-/// Which flyout is in the foreground right now (kept by the event hook).
-static FG_FLYOUT: AtomicU8 = AtomicU8::new(0);
-/// The last flyout that lost the foreground, and when (GetTickCount64).
+// Flyout bookkeeping, shared by the dock (clicks) and the event hook.
+// A button records what it asked for (PENDING); the next shell window to take
+// the foreground is that flyout (OPEN). When it loses the foreground it is
+// recorded as CLOSED, with the time, so a click that caused it is not a reopen.
+static PENDING_KIND: AtomicU8 = AtomicU8::new(0);
+static PENDING_AT: AtomicU64 = AtomicU64::new(0);
+static OPEN_KIND: AtomicU8 = AtomicU8::new(0);
+static OPEN_HWND: AtomicIsize = AtomicIsize::new(0);
 static CLOSED_KIND: AtomicU8 = AtomicU8::new(0);
 static CLOSED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Called by the event hook on every foreground change.
+unsafe fn track_flyout(hwnd: HWND) {
+    let now = GetTickCount64();
+    let open = OPEN_HWND.load(Ordering::Relaxed);
+    if open != 0 && open != hwnd as isize {
+        CLOSED_KIND.store(OPEN_KIND.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+        CLOSED_AT.store(now, Ordering::Relaxed);
+        OPEN_HWND.store(0, Ordering::Relaxed);
+    }
+    let by_class = flyout_kind(hwnd);
+    let pending = PENDING_KIND.load(Ordering::Relaxed);
+    let fresh = now.saturating_sub(PENDING_AT.load(Ordering::Relaxed)) < 1500;
+    let kind = if pending != 0 && fresh && is_shell_window(hwnd) {
+        PENDING_KIND.store(0, Ordering::Relaxed);
+        pending
+    } else {
+        by_class as u8
+    };
+    if kind != 0 {
+        OPEN_KIND.store(kind, Ordering::Relaxed);
+        OPEN_HWND.store(hwnd as isize, Ordering::Relaxed);
+    }
+    if by_class != Flyout::None {
+        center_flyout(hwnd, by_class);
+    }
+}
+
+/// A Windows shell window (Start, Search, Quick Settings, tray...), but not
+/// the hidden taskbar itself, which takes focus briefly on Win+B.
+unsafe fn is_shell_window(hwnd: HWND) -> bool {
+    if class_name(hwnd) == "Shell_TrayWnd" {
+        return false;
+    }
+    process_path(hwnd as isize).to_lowercase().starts_with(r"c:\windows\")
+}
 
 unsafe fn flyout_kind(hwnd: HWND) -> Flyout {
     match class_name(hwnd).as_str() {
@@ -837,13 +870,17 @@ pub enum Toggle {
 /// have just closed: that click was meant to close it, not reopen it.
 pub fn flyout_toggle(kind: Flyout) -> Toggle {
     unsafe {
-        if flyout_kind(GetForegroundWindow()) == kind {
+        let fg = GetForegroundWindow();
+        let open = OPEN_HWND.load(Ordering::Relaxed) == fg as isize && OPEN_KIND.load(Ordering::Relaxed) == kind as u8;
+        if open || flyout_kind(fg) == kind {
             return Toggle::Close;
         }
         let ago = GetTickCount64().saturating_sub(CLOSED_AT.load(Ordering::Relaxed));
         if CLOSED_KIND.load(Ordering::Relaxed) == kind as u8 && ago < 400 {
             return Toggle::Nothing;
         }
+        PENDING_KIND.store(kind as u8, Ordering::Relaxed);
+        PENDING_AT.store(GetTickCount64(), Ordering::Relaxed);
     }
     Toggle::Open
 }

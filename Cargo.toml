@@ -1,6 +1,6 @@
 [package]
 name = "glassbar"
-version = "0.3.1"
+version = "0.3.2"
 description = "A minimal, floating, translucent dock that replaces the Windows 11 taskbar"
 license = "MIT"
 repository = "https://github.com/kentuckyfb/glassbar"
