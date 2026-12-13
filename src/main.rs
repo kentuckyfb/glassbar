@@ -396,6 +396,7 @@ impl GlassBar {
         const TASKMGR: u32 = 10;
         const SETTINGS: u32 = 11;
         const QUIT: u32 = 12;
+        const AUTOSTART: u32 = 13;
 
         let mut items: Vec<(u32, &str)> = Vec::new();
         let x = match &req {
@@ -413,7 +414,14 @@ impl GlassBar {
                 *x
             }
             MenuRequest::Bar { x } => {
-                items.extend([(TASKMGR, "Task Manager"), (SETTINGS, "Personalization"), (0, ""), (QUIT, "Quit GlassBar")]);
+                let auto = if sys::autostart_enabled() { AUTOSTART | sys::MENU_CHECKED } else { AUTOSTART };
+                items.extend([
+                    (TASKMGR, "Task Manager"),
+                    (SETTINGS, "Personalization"),
+                    (0, ""),
+                    (auto, "Start with Windows"),
+                    (QUIT, "Quit GlassBar"),
+                ]);
                 *x
             }
         };
@@ -443,6 +451,7 @@ impl GlassBar {
             }
             (TASKMGR, _) => sys::launch("taskmgr.exe"),
             (SETTINGS, _) => sys::launch("ms-settings:personalization"),
+            (AUTOSTART, _) => sys::set_autostart(!sys::autostart_enabled()),
             (QUIT, _) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             _ => {}
         }

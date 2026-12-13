@@ -21,7 +21,7 @@ GlassBar hides the stock taskbar and puts a small rounded dock in the bottom cen
 
 Download `glassbar.exe` from the [latest release](../../releases/latest) and run it. Nothing gets installed.
 
-To start it with Windows, press <kbd>Win</kbd>+<kbd>R</kbd>, type `shell:startup`, and put a shortcut to `glassbar.exe` in that folder.
+To start it with Windows, right-click empty dock space and tick **Start with Windows**. Put `glassbar.exe` somewhere permanent first, since the entry points at the exe where it runs.
 
 ### Build from source
 
@@ -46,7 +46,7 @@ cargo build --release
 | `^` | Hidden tray icons |
 | Network / volume / battery | Quick Settings |
 | Clock | Calendar; its **Notifications** button opens the notification center |
-| Empty dock space, right-click | Task Manager, Personalization, **Quit GlassBar** |
+| Empty dock space, right-click | Task Manager, Personalization, **Start with Windows**, **Quit GlassBar** |
 
 Pinned apps are stored as one executable path per line in `%APPDATA%\GlassBar\pinned.txt`.
 

@@ -348,6 +348,9 @@ pub fn window_rect(hwnd: isize) -> Rc {
 
 /// Show a native (theme-aware, rounded) popup menu centered on `x`, sitting on
 /// top of `y`. Items with id 0 are separators. Returns the chosen id or 0.
+/// OR into a menu item id to draw a check mark next to it.
+pub const MENU_CHECKED: u32 = 1 << 31;
+
 pub fn popup_menu(hwnd: isize, items: &[(u32, &str)], x: i32, y: i32) -> u32 {
     unsafe {
         let h = hwnd as HWND;
@@ -357,7 +360,8 @@ pub fn popup_menu(hwnd: isize, items: &[(u32, &str)], x: i32, y: i32) -> u32 {
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
             } else {
                 let w = wide(text);
-                AppendMenuW(menu, MF_STRING, *id as usize, w.as_ptr());
+                let check = if id & MENU_CHECKED != 0 { MF_CHECKED } else { 0 };
+                AppendMenuW(menu, MF_STRING | check, (*id & !MENU_CHECKED) as usize, w.as_ptr());
             }
         }
         // A menu only dismisses on outside clicks when its owner is foreground.
@@ -453,6 +457,41 @@ pub fn light_theme() -> bool {
             &mut size,
         ) == 0
             && data != 0
+    }
+}
+
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "GlassBar";
+
+/// Whether GlassBar is registered to start when the user signs in.
+pub fn autostart_enabled() -> bool {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let (key, val) = (wide(RUN_KEY), wide(RUN_VALUE));
+    let mut size = 0u32;
+    unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr(), RRF_RT_REG_SZ, null_mut(), null_mut(), &mut size) == 0
+    }
+}
+
+/// Register (or unregister) the running exe to start at sign-in.
+pub fn set_autostart(on: bool) {
+    use windows_sys::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
+    let (key, val) = (wide(RUN_KEY), wide(RUN_VALUE));
+    unsafe {
+        if on {
+            let Ok(exe) = std::env::current_exe() else { return };
+            let cmd = wide(&format!("\"{}\"", exe.display()));
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                val.as_ptr(),
+                REG_SZ,
+                cmd.as_ptr() as *const c_void,
+                (cmd.len() * 2) as u32,
+            );
+        } else {
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr());
+        }
     }
 }
 
