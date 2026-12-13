@@ -1,6 +1,6 @@
 [package]
 name = "glassbar"
-version = "0.2.0"
+version = "0.3.0"
 description = "A minimal, floating, translucent dock that replaces the Windows 11 taskbar"
 license = "MIT"
 repository = "https://github.com/kentuckyfb/glassbar"
@@ -23,6 +23,10 @@ features = [
   "Win32_Graphics_Dwm",
   "Win32_UI_Shell",
   "Win32_System_Threading",
+  "Win32_System_Com",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_System_Power",
   "Win32_UI_HiDpi",

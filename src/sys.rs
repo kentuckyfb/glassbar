@@ -618,11 +618,17 @@ pub fn send_keys(keys: &[u16]) {
 pub const KEY_WIN: u16 = VK_LWIN;
 
 pub fn launch(target: &str) {
-    let op = wide("open");
     let file = wide(target);
-    unsafe {
+    // We never take focus ourselves, so hand our right to it to whatever we start.
+    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    // ShellExecute wants an STA thread for protocol links (ms-settings:, ...).
+    std::thread::spawn(move || unsafe {
+        use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        let op = wide("open");
         ShellExecuteW(null_mut(), op.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL);
-    }
+        CoUninitialize();
+    });
 }
 
 // ---------------------------------------------------------------- change notifications
@@ -706,6 +712,50 @@ pub fn local_time() -> LocalTime {
     }
 }
 
+// ---------------------------------------------------------------- network
+
+#[derive(Clone, Copy, PartialEq, Default)]
+pub enum Net {
+    #[default]
+    None,
+    Ethernet,
+    Wifi,
+}
+
+/// The kind of connection that is up and has a default gateway.
+pub fn network() -> Net {
+    use windows_sys::Win32::NetworkManagement::IpHelper::*;
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size = 16 * 1024u32;
+    let mut buf: Vec<u64> = Vec::new();
+    for _ in 0..3 {
+        buf.resize(size as usize / 8 + 1, 0);
+        let p = buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH;
+        let rc = unsafe { GetAdaptersAddresses(0, flags, null(), p, &mut size) };
+        if rc == ERROR_BUFFER_OVERFLOW {
+            continue;
+        }
+        if rc != 0 {
+            return Net::None;
+        }
+        let mut best = Net::None;
+        let mut cur = p as *const IP_ADAPTER_ADDRESSES_LH;
+        while !cur.is_null() {
+            let a = unsafe { &*cur };
+            if a.OperStatus == 1 && !a.FirstGatewayAddress.is_null() {
+                match a.IfType {
+                    6 => return Net::Ethernet, // wired wins, like Windows shows it
+                    71 => best = Net::Wifi,
+                    _ => {}
+                }
+            }
+            cur = a.Next;
+        }
+        return best;
+    }
+    Net::None
+}
+
 // ---------------------------------------------------------------- tray overflow
 
 /// Open the hidden-icons flyout of the (hidden) Windows tray.
@@ -713,16 +763,28 @@ pub fn open_tray_overflow() {
     // Win+B focuses the tray chevron, Enter opens it. Off the UI thread.
     std::thread::spawn(|| {
         send_keys(&[KEY_WIN, b'B' as u16]);
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        send_keys(&[VK_RETURN]);
+        // Only press Enter once the taskbar really has focus: anywhere else
+        // (an open Quick Settings, say) it would activate the wrong thing.
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            if unsafe { class_name(GetForegroundWindow()) } == "Shell_TrayWnd" {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                if unsafe { class_name(GetForegroundWindow()) } == "Shell_TrayWnd" {
+                    send_keys(&[VK_RETURN]);
+                }
+                return;
+            }
+        }
     });
 }
 
 /// Windows anchors its flyouts to the right corner; move them over the dock.
 unsafe fn center_flyout(hwnd: HWND) {
     let class = class_name(hwnd);
+    let overflow = matches!(class.as_str(), "TopLevelWindowForOverflowXamlIsland" | "NotifyIconOverflowWindow");
     let flyout = match class.as_str() {
-        "ControlCenterWindow" | "TopLevelWindowForOverflowXamlIsland" | "NotifyIconOverflowWindow" => true,
+        _ if overflow => true,
+        "ControlCenterWindow" => true,
         "Windows.UI.Core.CoreWindow" | "Xaml_WindowedPopupClass" => {
             let exe = process_path(hwnd as isize).to_lowercase();
             ["shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe", "shellhost.exe"]
@@ -742,8 +804,36 @@ unsafe fn center_flyout(hwnd: HWND) {
         return;
     }
     let x = mon.l + (mon.r - mon.l - w) / 2;
-    if (x - r.left).abs() > 2 {
-        SetWindowPos(hwnd, null_mut(), x, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    // The overflow anchors to the hidden taskbar and would cover the dock:
+    // sit it on the work area instead, like the other panels.
+    let y = if overflow { primary_monitor().work.b - (r.bottom - r.top) } else { r.top };
+    if (x - r.left).abs() > 2 || y != r.top {
+        SetWindowPos(hwnd, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if overflow {
+        // Opened from the keyboard, it draws a focus ring on the first icon.
+        // A click on its empty padding switches it to pointer mode.
+        let (cx, cy) = (x + 6, y + (r.bottom - r.top) - 6);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            click_at(cx, cy);
+        });
+    }
+}
+
+/// Click at a screen point without visibly moving the cursor.
+fn click_at(x: i32, y: i32) {
+    unsafe {
+        let mut old: POINT = zeroed();
+        GetCursorPos(&mut old);
+        SetCursorPos(x, y);
+        let input = |flags| INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+        };
+        let inputs = [input(MOUSEEVENTF_LEFTDOWN), input(MOUSEEVENTF_LEFTUP)];
+        SendInput(2, inputs.as_ptr(), size_of::<INPUT>() as i32);
+        SetCursorPos(old.x, old.y);
     }
 }
 

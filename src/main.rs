@@ -35,11 +35,11 @@ const MIN_FRAME: Duration = Duration::from_millis(16); // cap animations at ~60 
 
 // Calendar panel.
 const CAL_TITLE: &str = "GlassBar Calendar";
-const CAL_PAD: f32 = 16.0;
+const CAL_PAD: f32 = 18.0;
 const CELL: f32 = 40.0;
 const CAL_W: f32 = 7.0 * CELL + 2.0 * CAL_PAD;
-const CAL_H: f32 = 474.0;
-const CAL_GAP: f32 = 10.0; // between panel and dock
+const CAL_H: f32 = 486.0;
+const CAL_GAP: f32 = 8.0; // between panel and dock
 const CAL_SLIDE: f32 = 28.0; // how far it rises while opening
 
 /// Set by the window-event hook; tells the UI to re-read the window list.
@@ -150,6 +150,7 @@ struct GlassBar {
     icons: HashMap<String, Option<TextureHandle>>,
     foreground: isize,
     battery: Option<(u8, bool)>,
+    net: sys::Net,
     accent: Color32,
     topmost: bool,
     last_health: Instant,
@@ -164,6 +165,8 @@ struct Calendar {
     hwnd: isize,
     year: i32,
     month: u32, // 1..=12
+    nav_at: Option<Instant>,
+    nav_dir: i32,
 }
 
 fn days_in_month(y: i32, m: u32) -> u32 {
@@ -228,6 +231,7 @@ impl GlassBar {
             icons: HashMap::new(),
             foreground: 0,
             battery: None,
+            net: sys::Net::None,
             accent: Color32::from_rgb(r, g, b),
             topmost: true,
             last_health: Instant::now(),
@@ -336,6 +340,7 @@ impl GlassBar {
         let [r, g, b] = sys::accent_color();
         self.accent = Color32::from_rgb(r, g, b);
         self.battery = sys::battery();
+        self.net = sys::network();
     }
 
     fn groups(&self) -> Vec<Group> {
@@ -580,7 +585,12 @@ impl GlassBar {
         hover_fx(&ctx, &painter, &resp, status, &th);
         let cy = status.center().y;
         let mut gx = status.left() + 14.0;
-        glyph(&painter, pos2(gx, cy), '\u{E774}', 13.0, th.text);
+        let net = match self.net {
+            sys::Net::Ethernet => '\u{E839}',
+            sys::Net::Wifi => '\u{E701}',
+            sys::Net::None => '\u{E774}', // globe = no internet, as in Windows
+        };
+        glyph(&painter, pos2(gx, cy), net, 13.0, th.text);
         gx += 24.0;
         glyph(&painter, pos2(gx, cy), '\u{E767}', 13.0, th.text);
         if let Some((pct, charging)) = self.battery {
@@ -631,6 +641,7 @@ impl GlassBar {
         self.cal.opened_at = Some(Instant::now());
         self.cal.year = now.year as i32;
         self.cal.month = now.month as u32;
+        self.cal.nav_at = None;
     }
 
     /// The calendar lives in its own small window, created only while shown.
@@ -659,8 +670,14 @@ impl GlassBar {
         let accent = self.accent;
         let opened_at = self.cal.opened_at;
         let mut close = false;
-        let mut open_notifications = false;
-        let mut nav = 0i32;
+        let mut act = CalAction::default();
+        let slide = match self.cal.nav_at {
+            Some(at) => (self.cal.nav_dir, (at.elapsed().as_secs_f32() / 0.18).min(1.0)),
+            None => (0, 1.0),
+        };
+        if slide.1 < 1.0 {
+            ctx.request_repaint();
+        }
         let (year, month) = (self.cal.year, self.cal.month);
         let mut new_hwnd = None;
         let cal_hwnd = self.cal.hwnd;
@@ -684,21 +701,29 @@ impl GlassBar {
             }
             egui::CentralPanel::default().frame(egui::Frame::default()).show(cctx, |ui| {
                 ui.set_opacity(ease_out(t));
-                let r = draw_calendar(ui, &th, accent, year, month);
-                nav = r.0;
-                open_notifications = r.1;
+                act = draw_calendar(ui, &th, accent, year, month, slide);
             });
         });
 
         if let Some(h) = new_hwnd {
             self.cal.hwnd = h;
         }
-        if nav != 0 {
-            let m = self.cal.month as i32 - 1 + nav;
+        if act.nav != 0 {
+            let m = self.cal.month as i32 - 1 + act.nav;
             self.cal.year += m.div_euclid(12);
             self.cal.month = (m.rem_euclid(12) + 1) as u32;
+            self.cal.nav_at = Some(Instant::now());
+            self.cal.nav_dir = act.nav;
         }
-        if open_notifications {
+        if act.today {
+            let now = sys::local_time();
+            let dir = (now.year as i32 * 12 + now.month as i32) - (self.cal.year * 12 + self.cal.month as i32);
+            self.cal.year = now.year as i32;
+            self.cal.month = now.month as u32;
+            self.cal.nav_at = Some(Instant::now());
+            self.cal.nav_dir = dir.signum();
+        }
+        if act.notifications {
             self.cal.open = false;
             sys::send_keys(&[sys::KEY_WIN, b'N' as u16]);
         }
@@ -768,96 +793,160 @@ impl Drop for GlassBar {
 
 // ---------------------------------------------------------------- calendar
 
-/// Returns (month navigation: -1/0/+1, notifications button clicked).
-fn draw_calendar(ui: &mut egui::Ui, th: &Theme, accent: Color32, year: i32, month: u32) -> (i32, bool) {
+/// What the user did inside the calendar this frame.
+#[derive(Default)]
+struct CalAction {
+    nav: i32,           // months to move: -1, 0 or +1
+    today: bool,        // jump back to the current month
+    notifications: bool, // open the Windows notification center
+}
+
+/// `slide` is the month-change animation: (direction, progress 0..1).
+fn draw_calendar(ui: &mut egui::Ui, th: &Theme, accent: Color32, year: i32, month: u32, slide: (i32, f32)) -> CalAction {
     let ctx = ui.ctx().clone();
     let full = ui.max_rect();
     let p = ui.painter().clone();
     let now = sys::local_time();
     let left = full.left() + CAL_PAD;
-    let mut nav = 0;
+    let right = full.right() - CAL_PAD;
+    let mut act = CalAction::default();
 
-    // Big clock + today's date.
+    // Clock: large light numerals, AM/PM and the full date underneath.
     let h12 = if now.hour % 12 == 0 { 12 } else { now.hour % 12 };
+    let time = format!("{h12}:{:02}", now.minute);
+    let time_font = FontId::new(44.0, light());
+    let tw = p.layout_no_wrap(time.clone(), time_font.clone(), th.text).size().x;
+    p.text(pos2(left - 2.0, full.top() + 10.0), Align2::LEFT_TOP, time, time_font, th.text);
     let ampm = if now.hour < 12 { "AM" } else { "PM" };
-    p.text(pos2(left, full.top() + 18.0), Align2::LEFT_TOP, format!("{h12}:{:02}", now.minute), FontId::new(34.0, semibold()), th.text);
-    let time_w = p
-        .layout_no_wrap(format!("{h12}:{:02}", now.minute), FontId::new(34.0, semibold()), th.text)
-        .size()
-        .x;
-    p.text(pos2(left + time_w + 6.0, full.top() + 44.0), Align2::LEFT_TOP, ampm, FontId::proportional(14.0), th.dim);
-    let today = format!(
+    p.text(pos2(left + tw + 4.0, full.top() + 50.0), Align2::LEFT_BOTTOM, ampm, FontId::new(13.0, semibold()), th.dim);
+    let date = format!(
         "{}, {} {}",
         DAYS[(now.weekday % 7) as usize],
         MONTHS_LONG[(now.month.clamp(1, 12) - 1) as usize],
         now.day
     );
-    p.text(pos2(left, full.top() + 68.0), Align2::LEFT_TOP, today, FontId::proportional(13.5), th.dim);
+    p.text(pos2(left, full.top() + 70.0), Align2::LEFT_TOP, date, FontId::proportional(13.0), th.dim);
+    p.line_segment([pos2(left, full.top() + 100.0), pos2(right, full.top() + 100.0)], Stroke::new(1.0, th.divider));
 
-    // Month header with arrows.
-    let header_y = full.top() + 112.0;
+    // Month header: title slides with the grid; "Today" pill when away; arrows.
+    let (dir, st) = slide;
+    let e = ease_out(st);
+    let shift = (1.0 - e) * 14.0 * dir as f32;
+    let fade = e;
+    let header_y = full.top() + 126.0;
     let title = format!("{} {}", MONTHS_LONG[(month - 1) as usize], year);
-    p.text(pos2(left + 4.0, header_y), Align2::LEFT_CENTER, title, FontId::new(15.0, semibold()), th.text);
-    for (i, (ch, step)) in [('', -1), ('', 1)].into_iter().enumerate() {
-        let r = Rect::from_center_size(pos2(full.right() - CAL_PAD - 52.0 + i as f32 * 36.0, header_y), vec2(32.0, 32.0));
+    p.text(
+        pos2(left, header_y + shift * 0.5),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::new(15.0, semibold()),
+        th.text.gamma_multiply(fade),
+    );
+    let away = !(year == now.year as i32 && month == now.month as u32);
+    let away_t = ctx.animate_bool_with_time(Id::new("cal-away"), away, 0.15);
+    if away_t > 0.0 {
+        let r = Rect::from_center_size(pos2(right - 104.0, header_y), vec2(52.0, 24.0));
+        let resp = ui.interact(r, Id::new("cal-today"), Sense::click());
+        let h = ctx.animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+        p.rect_filled(r, CornerRadius::same(12), accent.gamma_multiply(0.18 + 0.12 * h).gamma_multiply(away_t));
+        p.text(r.center(), Align2::CENTER_CENTER, "Today", FontId::new(12.0, semibold()), accent.lerp_to_gamma(th.text, 0.35).gamma_multiply(away_t));
+        if resp.clicked() && away {
+            act.today = true;
+        }
+    }
+    for (i, (ch, step)) in [('\u{E70E}', -1), ('\u{E70D}', 1)].into_iter().enumerate() {
+        let r = Rect::from_center_size(pos2(right - 46.0 + i as f32 * 34.0, header_y), vec2(30.0, 30.0));
         let resp = ui.interact(r, Id::new(("cal-nav", i)), Sense::click());
-        hover_fx(&ctx, &p, &resp, r, th);
-        glyph(&p, r.center(), ch, 11.0, th.text);
+        let h = ctx.animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+        if h > 0.0 {
+            p.circle_filled(r.center(), 15.0, th.hover.gamma_multiply(h));
+        }
+        let press = if resp.is_pointer_button_down_on() { 0.85 } else { 1.0 };
+        glyph(&p, r.center(), ch, 11.0 * press, th.text);
         if resp.clicked() {
-            nav = step;
+            act.nav = step;
         }
     }
 
     // Weekday initials.
-    let grid_top = header_y + 26.0;
-    for (i, d) in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"].iter().enumerate() {
-        let c = pos2(left + (i as f32 + 0.5) * CELL, grid_top + 12.0);
-        p.text(c, Align2::CENTER_CENTER, *d, FontId::new(12.0, semibold()), th.dim);
+    let grid_top = header_y + 22.0;
+    for (i, d) in ["S", "M", "T", "W", "T", "F", "S"].iter().enumerate() {
+        let c = pos2(left + (i as f32 + 0.5) * CELL, grid_top + 10.0);
+        p.text(c, Align2::CENTER_CENTER, *d, FontId::new(11.5, semibold()), th.dim.gamma_multiply(0.8));
     }
 
-    // Day grid: 6 weeks, starting on the Sunday before the 1st.
+    // Day grid: 6 weeks starting on the Sunday before the 1st.
     let first = weekday(year, month, 1) as i32;
     let dim_now = days_in_month(year, month) as i32;
     let (py, pm) = if month == 1 { (year - 1, 12) } else { (year, month - 1) };
     let dim_prev = days_in_month(py, pm) as i32;
-    let is_this_month = year == now.year as i32 && month == now.month as u32;
+    let this_month = !away;
+    let rows_top = grid_top + 24.0;
     for cell in 0..42 {
         let day = cell - first + 1;
-        let (label, current) = if day < 1 {
-            (dim_prev + day, false)
+        let (label, offset) = if day < 1 {
+            (dim_prev + day, -1)
         } else if day > dim_now {
-            (day - dim_now, false)
+            (day - dim_now, 1)
         } else {
-            (day, true)
+            (day, 0)
         };
         let col = (cell % 7) as f32;
         let row = (cell / 7) as f32;
-        let c = pos2(left + (col + 0.5) * CELL, grid_top + 30.0 + (row + 0.5) * CELL);
-        let is_today = current && is_this_month && label == now.day as i32;
+        let c = pos2(left + (col + 0.5) * CELL, rows_top + (row + 0.5) * CELL + shift);
+        let r = Rect::from_center_size(c, vec2(CELL, CELL));
+        let resp = ui.interact(r, Id::new(("cal-day", cell)), Sense::click());
+        let is_today = offset == 0 && this_month && label == now.day as i32;
+        let h = ctx.animate_bool_with_time(resp.id, resp.hovered(), 0.1);
         if is_today {
-            p.circle_filled(c, 16.0, accent);
+            let grow = if resp.is_pointer_button_down_on() { 0.92 } else { 1.0 + 0.04 * h };
+            p.circle_filled(c, 16.0 * grow, accent.gamma_multiply(fade));
+        } else if h > 0.0 {
+            p.circle_filled(c, 16.0, th.hover.gamma_multiply(h * fade));
         }
         let color = if is_today {
             Color32::WHITE
-        } else if current {
+        } else if offset == 0 {
             th.text
         } else {
-            th.dim.gamma_multiply(0.55)
+            th.dim.gamma_multiply(0.45)
         };
-        p.text(c, Align2::CENTER_CENTER, label.to_string(), FontId::proportional(13.5), color);
+        let font = if is_today { FontId::new(13.5, semibold()) } else { FontId::proportional(13.5) };
+        p.text(c, Align2::CENTER_CENTER, label.to_string(), font, color.gamma_multiply(fade));
+        if resp.clicked() && offset != 0 {
+            act.nav = offset; // clicking a neighbouring month's day goes there
+        }
+    }
+
+    // Scroll anywhere over the panel to flip months.
+    if st >= 1.0 && ui.rect_contains_pointer(full) {
+        let dy = ui.input(|i| i.raw_scroll_delta.y);
+        if dy.abs() > 1.0 {
+            act.nav = if dy > 0.0 { -1 } else { 1 };
+        }
     }
 
     // Footer: hand off to the Windows notification center.
-    let fr = Rect::from_min_size(pos2(left, full.bottom() - CAL_PAD - 34.0), vec2(full.width() - 2.0 * CAL_PAD, 34.0));
+    let sep_y = full.bottom() - 58.0;
+    p.line_segment([pos2(left, sep_y), pos2(right, sep_y)], Stroke::new(1.0, th.divider));
+    let fr = Rect::from_min_max(pos2(left - 6.0, sep_y + 8.0), pos2(right + 6.0, full.bottom() - 10.0));
     let resp = ui.interact(fr, Id::new("cal-notif"), Sense::click());
-    p.rect_filled(fr, CornerRadius::same(6), th.hover.gamma_multiply(0.8));
-    hover_fx(&ctx, &p, &resp, fr, th);
-    glyph(&p, pos2(fr.left() + 20.0, fr.center().y), '', 13.0, th.text);
-    p.text(pos2(fr.left() + 38.0, fr.center().y), Align2::LEFT_CENTER, "Notifications", FontId::proportional(13.0), th.text);
-    (nav, resp.clicked())
+    let h = ctx.animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+    if h > 0.0 {
+        p.rect_filled(fr, CornerRadius::same(8), th.hover.gamma_multiply(h));
+    }
+    glyph(&p, pos2(fr.left() + 20.0, fr.center().y), '\u{EA8F}', 14.0, th.text);
+    p.text(pos2(fr.left() + 40.0, fr.center().y), Align2::LEFT_CENTER, "Notifications", FontId::proportional(13.5), th.text);
+    glyph(&p, pos2(fr.right() - 16.0 + 2.0 * h, fr.center().y), '\u{E76C}', 10.0, th.dim);
+    act.notifications = resp.clicked();
+    act
 }
 
 // ---------------------------------------------------------------- painting helpers
+
+fn light() -> FontFamily {
+    FontFamily::Name("light".into())
+}
 
 fn semibold() -> FontFamily {
     FontFamily::Name("semibold".into())
@@ -910,6 +999,7 @@ fn setup_fonts(ctx: &egui::Context) {
     };
     let has_ui = load("ui", &["segoeui.ttf"]);
     let has_sb = load("ui-sb", &["seguisb.ttf", "segoeuib.ttf"]);
+    let has_light = load("ui-light", &["segoeuil.ttf", "segoeuisl.ttf"]);
     let has_icons = load("icons", &["SegoeIcons.ttf", "segmdl2.ttf"]);
 
     let mut prop = fonts.families[&FontFamily::Proportional].clone();
@@ -922,6 +1012,11 @@ fn setup_fonts(ctx: &egui::Context) {
         sb.insert(0, "ui-sb".into());
     }
     fonts.families.insert(semibold(), sb);
+    let mut lt = prop.clone();
+    if has_light {
+        lt.insert(0, "ui-light".into());
+    }
+    fonts.families.insert(light(), lt);
     let mut icons = prop;
     if has_icons {
         icons.insert(0, "icons".into());
